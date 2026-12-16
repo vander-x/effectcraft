@@ -202,7 +202,6 @@ pub(crate) fn progress(r: &Response, label: &str, fraction: f32) {
     });
 }
 
-// ------------------------------------------------------------------------------------------
 // Things a panel paints that are not controls
 
 /// Make `rect` a node of the tree (egui paints text and shapes into the painter and leaves them
@@ -245,7 +244,6 @@ pub(crate) fn toggle_button(r: &Response, label: &str, on: bool) {
     });
 }
 
-// ------------------------------------------------------------------------------------------
 // List keyboard handling
 
 /// Ask for the keyboard focus on widget `id` once it is drawn (a list moves its focus to the row
