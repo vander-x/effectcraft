@@ -1,4 +1,6 @@
-use super::{Arc, EditorState, EngineError, Event, History, ItemId, Project, Result, Session, camera_track, commands, roto, warp};
+use std::collections::HashSet;
+
+use super::{Arc, EditorState, EngineError, Event, ItemId, Project, Result, Session, camera_track, commands, roto, warp};
 
 impl Session {
     /// Apply an undoable edit. `merge`: consecutive edits with the same key fold into one step.
@@ -46,7 +48,8 @@ impl Session {
     /// content the project and history are left as they were (only editor-state changes from `f`
     /// are kept) and no revision is bumped; otherwise the previous project is recorded as an
     /// undo step under `label`, unless it merges with the current merge key (then the redo branch
-    /// is dropped). An `Err` from `f` propagates with the session unchanged.
+    /// is dropped and no step is added, but the current state gets a new id). An `Err` from `f`
+    /// propagates with the session unchanged.
     fn edit_inner(&mut self, label: &str, merge: Option<&str>, f: &mut dyn FnMut(&mut Project, &mut EditorState) -> Result<()>) -> Result<()> {
         if self.script_ui.render_host.is_some() {
             return Err(EngineError::Other(crate::scriptui::RENDER_WAIT_MESSAGE.into()));
@@ -59,6 +62,8 @@ impl Session {
         effectcraft_project::styles::sync_global_light(&before, &mut p);
         // Essential Properties of precomp layers follow their comps' Essential Graphics.
         effectcraft_project::essential::sync_project(&before, &mut p);
+        // Every template instance has an identity, so a caller can tell when its instance is gone.
+        effectcraft_project::essential::assign_instance_ids(&mut p);
         // Warp Stabilizer analyses made from other frames are cleared (and queued again).
         for w in warp::invalidate(&before, &mut p) {
             if !self.warp_pending.contains(&w) {
@@ -89,6 +94,9 @@ impl Session {
             self.history.record(label, before, levels);
         } else {
             self.history.abandon_redo(&before);
+            // The edit folds into the previous step: no new undo step, but the project is a
+            // different state now, so an id read before it must not pass `expect` any more.
+            self.history.renew_current();
         }
         self.history.merge_key = merge.map(str::to_string);
         self.project = Arc::new(p);
@@ -153,6 +161,13 @@ impl Session {
         }
     }
 
+    /// The state `left` was the current one and the state with id `id` is now: the history holds
+    /// `left` under the id it had, and `id` is the current state's id.
+    fn swap_current_state(&mut self, left: &Arc<Project>, id: u64) {
+        let left_id = std::mem::replace(&mut self.history.current_id, id);
+        self.history.register(left, left_id);
+    }
+
     /// Undoes one step: the current project goes onto the redo stack, per-comp Resolution is kept
     /// as it was, the merge key is cleared, selections are sanitized for the replaced state (the
     /// on-canvas editor gets a new IME epoch only when its own document changed) and the session is
@@ -164,7 +179,9 @@ impl Session {
         let Some((label, p)) = self.history.undo.pop() else { return false };
         let edited = commands::text_edit::active_editor_snapshot(self);
         let probe = commands::kept_crypto_probe(self);
+        let id = self.history.id_of(&p);
         let cur = std::mem::replace(&mut self.project, p);
+        self.swap_current_state(&cur, id);
         self.keep_view_settings(&cur);
         self.history.merge_key = None;
         self.sanitize_after_replacement(edited.as_ref());
@@ -185,7 +202,9 @@ impl Session {
         let Some((label, p)) = self.history.redo.pop() else { return false };
         let edited = commands::text_edit::active_editor_snapshot(self);
         let probe = commands::kept_crypto_probe(self);
+        let id = self.history.id_of(&p);
         let cur = std::mem::replace(&mut self.project, p);
+        self.swap_current_state(&cur, id);
         self.keep_view_settings(&cur);
         self.history.merge_key = None;
         self.sanitize_after_replacement(edited.as_ref());
@@ -224,6 +243,7 @@ impl Session {
             job.wait();
         }
         self.render_job = None;
+        self.last_render_item = None;
         self.stored_paths = Default::default();
         self.stop_track();
         self.track_job = None;
@@ -242,6 +262,11 @@ impl Session {
         self.script_ui.project_epoch = self.script_ui.project_epoch.wrapping_add(1);
         p.fix_next_id();
         let lost = upgrade_effects(&mut p);
+        // The instances of the new project have identities of their own: no caller holds one yet.
+        // An in-memory snapshot (a clone of a project in use) may carry identities; drop them so
+        // none outlives the replacement.
+        p.instance_ids = Default::default();
+        effectcraft_project::essential::assign_instance_ids(&mut p);
         // Let go of what the closed project's footage and proxies decoded (frames, decoders,
         // models), and of what the new project's files decoded under an earlier project: the
         // media layer keys them by path, and the files may have changed since (#1070).
@@ -269,8 +294,24 @@ impl Session {
         // The set of footage effects read the channels of is sent again, even when it is empty.
         self.aux_footage = None;
         self.aux_needs = None;
-        self.history = History::default();
-        self.state = EditorState { snapping: true, view_layout: 1, ..Default::default() };
+        self.history.restart();
+        let same_project_reload = self.reverting && path.is_some() && self.path == path;
+        // Clear inputs now, before another edit can reuse a layer ID discarded by Revert.
+        let project = &self.project;
+        let mut layer_ids = None;
+        self.state.clear_effect_clipboard_layer_references(|id| {
+            if !same_project_reload {
+                return true;
+            }
+            let existing = layer_ids.get_or_insert_with(|| project.comps().flat_map(|(_, comp)| comp.layers.iter().map(|l| l.id.0)).collect::<HashSet<_>>());
+            !existing.contains(&id)
+        });
+        self.state = EditorState {
+            view_layout: 1,
+            effect_clipboard: std::mem::take(&mut self.state.effect_clipboard),
+            effect_clipboard_cleared_layer_references: self.state.effect_clipboard_cleared_layer_references,
+            ..Default::default()
+        };
         self.path = path;
         // The stamp is installed by the caller that actually read the file (file.open), from
         // the stamp observed with those bytes. New/demo projects have no file stamp.
@@ -307,11 +348,12 @@ impl Session {
 pub fn upgrade_effects(p: &mut Project) -> Vec<String> {
     let mut lost = vec![];
     let to_effect_space = p.schema < effectcraft_project::SCHEMA_EFFECT_SPACE;
-    // Effect bounds per layer: (size, top-left in layer coordinates).
+    // Schema-1 points used the source domain. Keep that historical origin independent of
+    // the current renderer's composition-space policy for effected shapes.
     let mut bounds = std::collections::HashMap::new();
     for (cid, c) in p.comps() {
         for l in &c.layers {
-            bounds.insert((*cid, l.id), effectcraft_render::effect_bounds(p, c, l));
+            bounds.insert((*cid, l.id), effectcraft_render::source_effect_bounds(p, c, l));
         }
     }
     let mut next = p.next_id;

@@ -17,9 +17,16 @@ impl Session {
             return Err(EngineError::Other(crate::scriptui::RENDER_WAIT_MESSAGE.into()));
         }
         let spec = commands::find(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
+        // A state id that is not the current one is refused as bad params even when the command
+        // is disabled (an empty undo stack), so the caller learns the state moved on.
+        if matches!(id, "edit.undo" | "edit.redo" | "edit.history") {
+            commands::check_expect(self, &params, id)?;
+        }
         if let Err(why) = (spec.enabled)(self) {
             // Explicit targets (agents, scripts) don't need a UI selection.
-            let explicit = (["layer", "layers", "prop", "keys"].iter().any(|k| params.get(k).is_some()) && commands::has_comp(self).is_ok())
+            // An `instance` identity names its target; a stale one is refused by the command.
+            let explicit = (matches!(id, "essential.set" | "essential.pushToComp" | "essential.revert") && params.get("instance").is_some_and(|i| !i.is_null()))
+                || (["layer", "layers", "prop", "keys"].iter().any(|k| params.get(k).is_some()) && commands::has_comp(self).is_ok())
                 || ["item", "items"].iter().any(|k| params.get(k).is_some())
                 // An explicit composition (the enablement looks at the active one).
                 || params.get("comp").is_some_and(|c| !c.is_null() && self.resolve_comp(Some(c)).is_ok());

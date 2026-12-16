@@ -1228,6 +1228,62 @@ fn footage_proxies_sequences_and_conform_rate() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #4137: `mainSource.loop = n` is Interpret Footage ▸ Loop; it was ignored, so the footage kept playing once.
+#[test]
+fn main_source_loop_is_written_to_the_footage() {
+    use effectcraft_engine::project::ItemKind;
+    let dir = std::env::temp_dir().join(format!("ec-script-loop-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("shot_0001.png"), b"").unwrap();
+    let pick = serde_json::to_string(&dir.join("shot_0001.png").to_string_lossy().replace('\\', "/")).unwrap();
+    let mut s = session();
+    s.importer = Some(Arc::new(Stills));
+    let o = ok(
+        &mut s,
+        &format!(
+            "var item = app.project.importFile(new ImportOptions(new File({pick}))); var before = item.mainSource.loop;\
+             item.mainSource.loop = 10; var after = item.mainSource.loop;\
+             var bad = 'none'; try {{ item.mainSource.loop = 0; }} catch (e) {{ bad = String(e); }}\
+             var inf = 'none'; try {{ item.mainSource.loop = Infinity; }} catch (e) {{ inf = String(e); }}\
+             [before, after, item.mainSource.loop, bad, inf]"
+        ),
+    );
+    assert_eq!(o.result.as_array().map(|a| a[..3].to_vec()), Some(vec![json!(1), json!(10), json!(10)]), "{:?}", o.result);
+    assert!(o.result[3].as_str().is_some_and(|m| m.contains("loop must be 1 or more")), "{:?}", o.result);
+    assert!(o.result[4].as_str().is_some_and(|m| m.contains("loop must be 1 or more")), "Infinity is rejected: {:?}", o.result);
+    let loops: Vec<u32> = s.project.items.values().filter_map(|i| if let ItemKind::Footage(f) = &i.kind { Some(f.loop_count) } else { None }).collect();
+    assert_eq!(loops, [10], "the project's footage holds the loop count");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #4137: CAMERA_OR_POINT_OF_INTEREST on a 3D layer is Orient Towards Camera (it was refused as "towardsPointOfInterest
+/// is not available"); on a camera it stays Orient Towards Point of Interest, and a text layer keeps reading
+/// back CHARACTERS_TOWARD_CAMERA.
+#[test]
+fn camera_or_point_of_interest_orients_a_3d_layer_towards_the_camera() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"
+        var comp = app.project.items.addComp("Orient", 640, 360, 1, 2, 25);
+        var cam = comp.layers.addCamera("Cam", [320, 180]);
+        var card = comp.layers.addSolid([1, 0, 0], "Card", 640, 360, 1);
+        card.threeDLayer = true;
+        card.autoOrient = AutoOrientType.CAMERA_OR_POINT_OF_INTEREST;
+        cam.autoOrient = AutoOrientType.CAMERA_OR_POINT_OF_INTEREST;
+        var all = [card, cam].map(function (l) { return [l.__info().autoOrient, l.autoOrient === AutoOrientType.CAMERA_OR_POINT_OF_INTEREST]; });
+        card.autoOrient = AutoOrientType.NO_AUTO_ORIENT;
+        all.push(card.__info().autoOrient);
+        var txt = comp.layers.addText("Hi");
+        txt.threeDLayer = true;
+        txt.autoOrient = AutoOrientType.CHARACTERS_TOWARD_CAMERA;
+        all.push(txt.autoOrient === AutoOrientType.CHARACTERS_TOWARD_CAMERA);
+        all
+        "#,
+    );
+    assert_eq!(o.result, json!([["TowardsCamera", true], ["TowardsPointOfInterest", true], "Off", true]), "{:?}", o.result);
+}
+
 /// #813: `AVLayer.replaceSource` changes the source item and keeps the layer's name, timing and
 /// properties; a folder is not a source.
 #[test]
@@ -1758,6 +1814,31 @@ fn a_per_key_method_in_another_comp_changes_only_its_key_and_keeps_both_selectio
     assert_eq!(&v[5..7], &[json!(false), json!(true)], "A's key selection kept: {v:?}");
     assert_eq!(&v[7..12], &[json!(2), json!(1), json!(90), json!(true), json!("A")], "key 1 removed, A still active: {v:?}");
     assert_eq!(&v[12..], &[json!(false), json!(true)], "C's key selection kept, the target key not added: {v:?}");
+}
+
+/// A stored key is edited by its place, not through a time that must convert to comp time: on a
+/// layer stretched to 9900 % the key at 100 000 s has no comp time in range, and it is still
+/// eased, re-interpolated and removed by the per-key methods.
+#[test]
+fn per_key_methods_edit_a_stored_key_whose_comp_time_is_out_of_range() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"
+        var c = app.project.items.addComp("R", 100, 100, 1, 5, 25);
+        var l = c.layers.addNull();
+        var p = l.transform.opacity;
+        p.setValuesAtTimes([0, 1, 100000], [0, 50, 100]);
+        l.stretch = 9900;
+        var hold = KeyframeInterpolationType.HOLD;
+        p.setInterpolationTypeAtKey(3, hold, hold);
+        var out = [p.numKeys, p.keyInInterpolationType(3) == hold, p.keyOutInterpolationType(3) == hold, p.keyOutInterpolationType(1) == hold];
+        p.removeKey(3);
+        out.push(p.numKeys);
+        out;
+        "#,
+    );
+    assert_eq!(o.result, json!([3, true, true, false, 2]));
 }
 
 /// #808: sourcePointToComp and compPointToSource follow the layer's transform.
